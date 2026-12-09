@@ -65,6 +65,10 @@ function index_write(array $index): bool
  */
 function index_reconcile(): array
 {
+    if (!is_dir(STORAGE_DIR)) {
+        return [];
+    }
+    store_lock();
     $index = index_load();
     $before = $index;
 
@@ -93,6 +97,42 @@ function index_reconcile(): array
     return $index;
 }
 
+/** Returns the first free display title, ignoring the file being renamed. */
+function available_title(string $title, string $except = ''): string
+{
+    $index = index_load();
+    $taken = [];
+    foreach (store_list() as $slug) {
+        if ($slug !== $except) {
+            $taken[strtolower($index[$slug]['title'] ?? title_default($slug))] = true;
+        }
+    }
+
+    $candidate = $title;
+    if (!isset($taken[strtolower($candidate)])) {
+        return $candidate;
+    }
+
+    preg_match('/^(.*?)(\.(?:txt|md))?$/isD', $title, $parts);
+    $stem = preg_replace('/ \(\d+\)$/', '', $parts[1]);
+    $extension = $parts[2] ?? '';
+    for ($number = 2; isset($taken[strtolower($candidate)]); $number++) {
+        $suffix = ' (' . $number . ')' . $extension;
+        $candidate = title_prefix($stem, MAX_TITLE_LENGTH - strlen($suffix)) . $suffix;
+    }
+    return $candidate;
+}
+
+function title_prefix(string $title, int $length = MAX_TITLE_LENGTH): string
+{
+    $prefix = substr($title, 0, $length);
+    // The byte limit can land inside a UTF-8 character.
+    while (preg_match('//u', $prefix) !== 1) {
+        $prefix = substr($prefix, 0, -1);
+    }
+    return $prefix;
+}
+
 /** Metadata for one slug, with defaults filled in. */
 function index_entry(string $slug): array
 {
@@ -112,7 +152,7 @@ function index_update(string $slug, $title = null, $tags = null)
     $entry = $index[$slug] ?? ['title' => title_default($slug), 'tags' => []];
 
     if ($title !== null && trim((string) $title) !== '') {
-        $entry['title'] = substr(trim((string) $title), 0, MAX_TITLE_LENGTH);
+        $entry['title'] = title_prefix(trim((string) $title));
     }
     if ($tags !== null) {
         $entry['tags'] = tags_normalize($tags);
@@ -148,7 +188,7 @@ function slug_from_title(string $title): string
 
     $slug = $base . '.txt';
     $n = 2;
-    while (store_exists($slug) && $n < 1000) {
+    while (store_exists($slug)) {
         $slug = $base . '-' . $n . '.txt';
         $n++;
     }

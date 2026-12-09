@@ -71,6 +71,7 @@ el.newFileBtn.addEventListener('click', () => {
 
 el.saveForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (el.submitBtn.disabled) return;
 
     const text = el.textContent.value;
     const title = el.filenameInput.value.trim();
@@ -89,49 +90,42 @@ el.saveForm.addEventListener('submit', async (e) => {
         return;
     }
 
-    /*
-     * A new file whose title matches an existing one would leave two entries
-     * the user cannot tell apart. Offer to update that file instead — and if
-     * they decline, let them pick a different title rather than saving a twin.
-     */
-    let overwriteTarget = '';
-    if (!state.editingFile) {
-        const clash = state.files.find(
-            (f) => (f.title || f.name).toLowerCase() === title.toLowerCase());
-
-        if (clash) {
-            const ok = await confirmDialog(
-                'A file with this title exists',
-                `“${clash.title || clash.name}” is already saved. Replace its content?`,
-                'Replace it'
-            );
-            if (!ok) {
-                el.filenameInput.select();
-                return;
-            }
-            overwriteTarget = clash.name;
-        }
-    }
-
+    const filename = state.editingFile;
+    let base = state.editBaseVersion;
+    const meta = { title, tags };
     el.submitBtn.disabled = true;
     try {
-        const editing = state.editingFile || overwriteTarget;
-
-        // An explicit overwrite has no base version to check against
-        const result = editing
-            ? await store().update(
-                editing,
-                text,
-                overwriteTarget ? '' : state.editBaseVersion,
-                { title, tags })
-            : await store().save(title, text, tags);
-
-        await afterWrite(result, editing ? 'updated' : 'saved');
-    } catch (error) {
-        if (error.code === 'conflict') {
-            await resolveConflict(state.editingFile, text, error.data);
-        } else {
-            toast(error.message, 'error');
+        while (true) {
+            try {
+                const result = filename
+                    ? await store().update(filename, text, base, meta)
+                    : await store().save(meta.title, text, tags);
+                await afterWrite(result, filename ? 'updated' : 'saved');
+                return;
+            } catch (error) {
+                if (error.code === 'duplicate_title') {
+                    const suggestion = error.data.suggestion;
+                    const accepted = await confirmDialog(
+                        'A file with this title already exists',
+                        `Save as “${suggestion}”?`,
+                        'Use this title'
+                    );
+                    if (!accepted) {
+                        el.filenameInput.select();
+                        return;
+                    }
+                    meta.title = suggestion;
+                    el.filenameInput.value = suggestion;
+                    updateFilenameHint();
+                    scheduleDraftSave();
+                } else if (error.code === 'conflict') {
+                    base = await resolveConflict(filename, error.data);
+                    if (!base) return;
+                } else {
+                    toast(error.message, 'error');
+                    return;
+                }
+            }
         }
     } finally {
         el.submitBtn.disabled = false;
@@ -183,10 +177,9 @@ el.conflictBackdrop.addEventListener('click', (e) => {
 });
 
 /**
- * @param myText   what the user has in the editor
  * @param theirs   {current, version} as returned by the rejected write
  */
-async function resolveConflict(filename, myText, theirs) {
+async function resolveConflict(filename, theirs) {
     const live = (theirs && theirs.current) || '';
     const liveVersion = (theirs && theirs.version) || '';
 
@@ -197,18 +190,7 @@ async function resolveConflict(filename, myText, theirs) {
         return;
     }
 
-    if (choice === 'mine') {
-        // Retry against the version we were just shown. The other copy is not
-        // lost: the overwrite snapshots it into the revision history first.
-        try {
-            const result = await store().update(filename, myText, liveVersion);
-            await afterWrite(result, 'saved over the other version');
-            toast('The replaced version is in History if you need it.');
-        } catch (error) {
-            toast(error.message, 'error');
-        }
-        return;
-    }
+    if (choice === 'mine') return liveVersion;
 
     if (choice === 'theirs') {
         state.editBaseVersion = liveVersion;

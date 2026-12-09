@@ -53,7 +53,7 @@ function slugFromTitle(title, taken = {}) {
 
     let slug = base + '.txt';
     let n = 2;
-    while (taken[slug] && n < 1000) {
+    while (taken[slug]) {
         slug = `${base}-${n}.txt`;
         n++;
     }
@@ -166,8 +166,10 @@ const serverStore = {
             tags: data.tags || []
         };
     },
-    async save(title, text, tags = []) {
-        const data = await guarded(apiPost('save', { title, text, tags: tags.join(',') }));
+    async save(title, text, tags = [], { numberDuplicates = false } = {}) {
+        const fields = { title, text, tags: tags.join(',') };
+        if (numberDuplicates) fields.duplicate = 'number';
+        const data = await guarded(apiPost('save', fields));
         return {
             filename: data.filename,
             version: data.version,
@@ -279,6 +281,30 @@ function localMeta(name, record) {
     };
 }
 
+function localAvailableTitle(files, title, except = '') {
+    const taken = new Set(Object.keys(files)
+        .filter((name) => name !== except)
+        .map((name) => (files[name].title || titleDefault(name)).toLowerCase()));
+    if (!taken.has(title.toLowerCase())) return title;
+
+    const [, base, extension = ''] = /^(.*?)(\.(?:txt|md))?$/is.exec(title);
+    const stem = base.replace(/ \(\d+\)$/, '');
+    let candidate = title;
+    for (let number = 2; taken.has(candidate.toLowerCase()); number++) {
+        const suffix = ` (${number})${extension}`;
+        candidate = stem.slice(0, 120 - suffix.length) + suffix;
+    }
+    return candidate;
+}
+
+function duplicateLocalTitle(suggestion) {
+    return new ApiError('A file with this title already exists.', 'duplicate_title', { suggestion });
+}
+
+function withLocalWriteLock(operation) {
+    return navigator.locks ? navigator.locks.request(LS_KEY, operation) : operation();
+}
+
 const localStore = {
     async list() {
         const files = readStore();
@@ -309,142 +335,165 @@ const localStore = {
         });
     },
     async read(filename) {
-        const files = readStore();
-        if (!files[filename]) throw new ApiError('File not found.', 'not_found');
+        return withLocalWriteLock(() => {
+            const files = readStore();
+            if (!files[filename]) throw new ApiError('File not found.', 'not_found');
 
-        // Records written before versioning get a token on first read
-        if (!files[filename].version) {
-            files[filename].version = newStamp();
-            writeStore(files);
-        }
+            // Records written before versioning get a token on first read
+            if (!files[filename].version) {
+                files[filename].version = newStamp();
+                writeStore(files);
+            }
 
-        const record = files[filename];
-        return {
-            content: record.content,
-            version: record.version,
-            title: record.title || titleDefault(filename),
-            tags: normalizeTags(record.tags || [])
-        };
+            const record = files[filename];
+            return {
+                content: record.content,
+                version: record.version,
+                title: record.title || titleDefault(filename),
+                tags: normalizeTags(record.tags || [])
+            };
+        });
     },
-    async save(title, text, tags = []) {
-        const files = readStore();
-        const name = slugFromTitle(title, files);
-        const version = newStamp();
+    async save(title, text, tags = [], { numberDuplicates = false } = {}) {
+        return withLocalWriteLock(() => {
+            const files = readStore();
+            title = title.trim().slice(0, 120);
+            const available = localAvailableTitle(files, title);
+            if (available !== title && !numberDuplicates) throw duplicateLocalTitle(available);
+            title = available;
+            const name = slugFromTitle(title, files);
+            const version = newStamp();
 
-        files[name] = {
-            content: text,
-            timestamp: new Date().toISOString(),
-            version,
-            title: title.trim().slice(0, 120),
-            tags: normalizeTags(tags)
-        };
-        writeStore(files);
+            files[name] = {
+                content: text,
+                timestamp: new Date().toISOString(),
+                version,
+                title,
+                tags: normalizeTags(tags)
+            };
+            writeStore(files);
 
-        return { filename: name, version, title: files[name].title, tags: files[name].tags };
+            return { filename: name, version, title: files[name].title, tags: files[name].tags };
+        });
     },
     async update(filename, text, base = '', meta = {}) {
-        const files = readStore();
-        const existing = files[filename];
-        if (!existing) throw new ApiError('File not found.', 'not_found');
+        return withLocalWriteLock(() => {
+            const files = readStore();
+            const existing = files[filename];
+            if (!existing) throw new ApiError('File not found.', 'not_found');
 
-        // Another tab sharing this localStorage may have saved in the meantime
-        if (base && existing.version && existing.version !== base) {
-            throw new ApiError('This file changed since you opened it.', 'conflict', {
-                current: existing.content,
-                version: existing.version
-            });
-        }
+            // Another tab sharing this localStorage may have saved in the meantime
+            if (base && existing.version && existing.version !== base) {
+                throw new ApiError('This file changed since you opened it.', 'conflict', {
+                    current: existing.content,
+                    version: existing.version
+                });
+            }
 
-        localSnapshot(filename);
-        const version = newStamp();
+            const previousTitle = existing.title || titleDefault(filename);
+            const title = meta.title === undefined ? previousTitle : String(meta.title).trim().slice(0, 120);
+            if (title.toLowerCase() !== previousTitle.toLowerCase()) {
+                const available = localAvailableTitle(files, title, filename);
+                if (available !== title) throw duplicateLocalTitle(available);
+            }
 
-        files[filename] = {
-            content: text,
-            timestamp: new Date().toISOString(),
-            version,
-            // Renaming rewrites the title, never the key — versions and trash
-            // entries point at the key, so moving it would orphan them
-            title: meta.title !== undefined
-                ? String(meta.title).trim().slice(0, 120)
-                : (existing.title || titleDefault(filename)),
-            tags: meta.tags !== undefined
-                ? normalizeTags(meta.tags)
-                : normalizeTags(existing.tags || [])
-        };
-        writeStore(files);
+            localSnapshot(filename);
+            const version = newStamp();
 
-        return { filename, version, title: files[filename].title, tags: files[filename].tags };
+            files[filename] = {
+                content: text,
+                timestamp: new Date().toISOString(),
+                version,
+                // Renaming rewrites the title, never the key — versions and trash
+                // entries point at the key, so moving it would orphan them
+                title,
+                tags: meta.tags !== undefined
+                    ? normalizeTags(meta.tags)
+                    : normalizeTags(existing.tags || [])
+            };
+            writeStore(files);
+
+            return { filename, version, title: files[filename].title, tags: files[filename].tags };
+        });
     },
     async remove(filename) {
-        const files = readStore();
-        if (!files[filename]) throw new ApiError('File not found.', 'not_found');
+        return withLocalWriteLock(() => {
+            const files = readStore();
+            if (!files[filename]) throw new ApiError('File not found.', 'not_found');
 
-        const id = newStamp() + '__' + filename;
-        const trash = readJson(LS_TRASH);
-        trash[id] = {
-            name: filename,
-            title: files[filename].title || titleDefault(filename),
-            tags: files[filename].tags || [],
-            content: files[filename].content,
-            deleted: Math.floor(Date.now() / 1000)
-        };
-        writeJson(LS_TRASH, trash);
+            const id = newStamp() + '__' + filename;
+            const trash = readJson(LS_TRASH);
+            trash[id] = {
+                name: filename,
+                title: files[filename].title || titleDefault(filename),
+                tags: files[filename].tags || [],
+                content: files[filename].content,
+                deleted: Math.floor(Date.now() / 1000)
+            };
+            writeJson(LS_TRASH, trash);
 
-        delete files[filename];
-        writeStore(files);
-        return id;
+            delete files[filename];
+            writeStore(files);
+            return id;
+        });
     },
 
     async listTrash() {
-        localTrashPurge();
-        const trash = readJson(LS_TRASH);
+        return withLocalWriteLock(() => {
+            localTrashPurge();
+            const trash = readJson(LS_TRASH);
 
-        return Object.keys(trash).map((id) => ({
-            id,
-            name: trash[id].name,
-            title: trash[id].title || titleDefault(trash[id].name),
-            deleted: trash[id].deleted,
-            size: trash[id].content.length
-        })).sort((a, b) => b.deleted - a.deleted);
+            return Object.keys(trash).map((id) => ({
+                id,
+                name: trash[id].name,
+                title: trash[id].title || titleDefault(trash[id].name),
+                deleted: trash[id].deleted,
+                size: trash[id].content.length
+            })).sort((a, b) => b.deleted - a.deleted);
+        });
     },
     async restore(id) {
-        const trash = readJson(LS_TRASH);
-        const entry = trash[id];
-        if (!entry) throw new ApiError('That trash entry no longer exists.', 'not_found');
+        return withLocalWriteLock(() => {
+            const trash = readJson(LS_TRASH);
+            const entry = trash[id];
+            if (!entry) throw new ApiError('That trash entry no longer exists.', 'not_found');
 
-        const files = readStore();
-        let target = entry.name;
+            const files = readStore();
+            let target = entry.name;
 
-        // Never overwrite a live file with a restored one
-        if (files[target]) {
-            const base = target.replace(/\.txt$/, '');
-            let n = 2;
-            while (files[`${base}-restored-${n}.txt`] && n < 100) n++;
-            target = `${base}-restored-${n}.txt`;
-        }
+            // Never overwrite a live file with a restored one
+            if (files[target]) {
+                const base = target.replace(/\.txt$/, '');
+                let n = 2;
+                while (files[`${base}-restored-${n}.txt`] && n < 100) n++;
+                target = `${base}-restored-${n}.txt`;
+            }
 
-        files[target] = {
-            content: entry.content,
-            timestamp: new Date().toISOString(),
-            version: newStamp(),
-            title: entry.title || titleDefault(entry.name),
-            tags: normalizeTags(entry.tags || [])
-        };
-        writeStore(files);
+            files[target] = {
+                content: entry.content,
+                timestamp: new Date().toISOString(),
+                version: newStamp(),
+                title: entry.title || titleDefault(entry.name),
+                tags: normalizeTags(entry.tags || [])
+            };
+            writeStore(files);
 
-        delete trash[id];
-        writeJson(LS_TRASH, trash);
-        return target;
+            delete trash[id];
+            writeJson(LS_TRASH, trash);
+            return target;
+        });
     },
     async destroyTrash(id) {
-        const trash = readJson(LS_TRASH);
-        const entry = trash[id];
-        if (!entry) throw new ApiError('That trash entry no longer exists.', 'not_found');
+        return withLocalWriteLock(() => {
+            const trash = readJson(LS_TRASH);
+            const entry = trash[id];
+            if (!entry) throw new ApiError('That trash entry no longer exists.', 'not_found');
 
-        delete trash[id];
-        writeJson(LS_TRASH, trash);
+            delete trash[id];
+            writeJson(LS_TRASH, trash);
 
-        if (!readStore()[entry.name]) localVersionsDestroy(entry.name);
+            if (!readStore()[entry.name]) localVersionsDestroy(entry.name);
+        });
     },
 
     async listVersions(filename) {

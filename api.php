@@ -286,6 +286,13 @@ switch ($action) {
         }
 
         $text = required_text((string) ($_POST['text'] ?? ''));
+        store_lock();
+        $title = title_prefix($title);
+        $available = available_title($title);
+        if ($available !== $title && ($_POST['duplicate'] ?? '') !== 'number') {
+            fail('A file with this title already exists.', 409, 'duplicate_title', ['suggestion' => $available]);
+        }
+        $title = $available;
         $target = slug_from_title($title);
 
         if (!store_write($target, $text)) {
@@ -307,11 +314,13 @@ switch ($action) {
         require_auth();
         require_csrf();
 
-        $filename = required_name((string) ($_POST['filename'] ?? ''));
+        $filename = basename(trim(required_name((string) ($_POST['filename'] ?? ''))));
         $text = required_text((string) ($_POST['text'] ?? ''));
 
         $base = (string) ($_POST['base'] ?? '');
+        $title = title_prefix(trim((string) ($_POST['title'] ?? '')));
 
+        store_lock();
         $current = store_read($filename);
         if ($current === null) {
             fail('File not found.', 404, 'not_found');
@@ -324,13 +333,20 @@ switch ($action) {
          * choice rather than silently discarding somebody's work.
          */
         $currentVersion = store_version($current);
-        if ($base !== '' && !hash_equals($currentVersion, $base)) {
+        if (!hash_equals($currentVersion, $base)) {
             fail(
                 'This file changed since you opened it.',
                 409,
                 'conflict',
                 ['current' => $current, 'version' => $currentVersion]
             );
+        }
+
+        if ($title !== '' && strcasecmp($title, index_entry($filename)['title']) !== 0) {
+            $available = available_title($title, $filename);
+            if ($available !== $title) {
+                fail('A file with this title already exists.', 409, 'duplicate_title', ['suggestion' => $available]);
+            }
         }
 
         versions_snapshot($filename);     // keep the outgoing content
@@ -346,7 +362,7 @@ switch ($action) {
          */
         index_update(
             basename($filename),
-            array_key_exists('title', $_POST) ? $_POST['title'] : null,
+            $title,
             array_key_exists('tags', $_POST) ? $_POST['tags'] : null
         );
         $meta = index_entry(basename($filename));
@@ -362,6 +378,7 @@ switch ($action) {
     case 'delete':
         require_auth();
         require_csrf();
+        store_lock();
 
         $filename = required_name((string) ($_POST['filename'] ?? ''));
 
@@ -380,6 +397,7 @@ switch ($action) {
 
     case 'trash_list':
         require_auth();
+        store_lock();
         trash_purge();
         ok(['entries' => trash_list()]);
         break;
@@ -387,6 +405,7 @@ switch ($action) {
     case 'restore':
         require_auth();
         require_csrf();
+        store_lock();
 
         $id = required_name((string) ($_POST['id'] ?? ''), 'A trash entry id');
 
@@ -411,6 +430,7 @@ switch ($action) {
     case 'trash_delete':
         require_auth();
         require_csrf();
+        store_lock();
 
         $id = required_name((string) ($_POST['id'] ?? ''), 'A trash entry id');
 

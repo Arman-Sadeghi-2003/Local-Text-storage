@@ -15,6 +15,20 @@ function store_init(): bool
     return @mkdir(STORAGE_DIR, 0755, true) || is_dir(STORAGE_DIR);
 }
 
+/** Hold the shared file and title-index lock until the API request ends. */
+function store_lock()
+{
+    static $lock = null;
+    if (is_resource($lock)) {
+        return;
+    }
+
+    $lock = store_init() ? @fopen(STORAGE_DIR . '/.write.lock', 'c') : false;
+    if ($lock === false || !flock($lock, LOCK_EX)) {
+        fail('Could not lock file storage.', 500);
+    }
+}
+
 /**
  * Resolve an existing file's name to an absolute path inside STORAGE_DIR.
  * Returns null when the name is unusable — traversal, wrong extension, hidden file.

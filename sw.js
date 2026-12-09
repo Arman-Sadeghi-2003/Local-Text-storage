@@ -9,7 +9,7 @@
  * serving the old bundle from cache.
  */
 
-const CACHE_VERSION = 'tfs-v6';
+const CACHE_VERSION = 'tfs-v7';
 
 const SHELL = [
     './',

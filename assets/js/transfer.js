@@ -142,10 +142,11 @@ async function importFiles(fileList) {
         }
 
         try {
-            await store().save(entry.title, entry.content, entry.tags);
+            await store().save(entry.title, entry.content, entry.tags, { numberDuplicates: !skipClashes });
             imported++;
         } catch (error) {
-            failed++;
+            if (error.code === 'duplicate_title') skipped++;
+            else failed++;
         }
     }
 
@@ -235,7 +236,8 @@ async function migrateLocalToServer() {
             await serverStore.save(title, record.content, normalizeTags(record.tags || []));
             uploaded++;
         } catch (error) {
-            failed++;
+            if (error.code === 'duplicate_title') skipped++;
+            else failed++;
         }
     }
 

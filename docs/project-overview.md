@@ -139,8 +139,8 @@ All responses are JSON with a `success` boolean; failures add an `error` string,
 | `search` | GET | ✓ | — | `q` matched against titles, tags, names and contents; adds `{snippet, matches}` |
 | `export` | GET | ✓ | — | Every file with its title, tags and content as one JSON bundle |
 | `read` | GET | ✓ | — | `{filename, content, version, title, tags}` |
-| `save` | POST | ✓ | ✓ | Takes `title` and optional `tags`; derives a free slug and indexes it |
-| `update` | POST | ✓ | ✓ | Checks `base`, snapshots, overwrites; optional `title`/`tags` rename and retag. 409 on conflict |
+| `save` | POST | ✓ | ✓ | Creates a file with `title` and optional `tags`. A duplicate title returns 409. Bulk import can pass `duplicate=number` to accept a numbered copy. |
+| `update` | POST | ✓ | ✓ | Requires the current `base` token, snapshots the outgoing content, and saves optional title and tag changes. Returns 409 for stale versions or duplicate titles. |
 | `delete` | POST | ✓ | ✓ | Moves the file to the trash, returns its trash `id` |
 | `trash_list` | GET | ✓ | — | Trash entries `{id, name, deleted, size}`, newest first |
 | `restore` | POST | ✓ | ✓ | Moves an entry back into storage, returns the final name |
@@ -148,7 +148,7 @@ All responses are JSON with a `success` boolean; failures add an `error` string,
 | `versions` | GET | ✓ | — | Revisions of a file `{stamp, saved, size}`, newest first |
 | `version_read` | GET | ✓ | — | `{filename, stamp, content}` for one revision |
 
-Error codes used by the client: `unauthenticated`, `csrf`, `bad_credentials`, `rate_limited`, `not_configured`, `already_configured`, `not_found`, `conflict`, `network`. A `conflict` response additionally carries `current` (the live content) and `version`.
+Error codes used by the client: `unauthenticated`, `csrf`, `bad_credentials`, `rate_limited`, `not_configured`, `already_configured`, `not_found`, `conflict`, `duplicate_title`, `network`. A `conflict` response carries `current` (the live content) and `version`. A `duplicate_title` response carries a numbered `suggestion`.
 
 ### Security model
 
@@ -163,7 +163,7 @@ Error codes used by the client: `unauthenticated`, `csrf`, `bad_credentials`, `r
 
 No request handler touches the filesystem directly. Everything goes through `store_*` for live files, `index_*` for titles and tags, `versions_*` for revisions, and `trash_*` for soft deletes.
 
-**Revisions.** `versions_snapshot()` runs before every overwrite — from both `save` and `update` — copying the outgoing content to `datasets/.versions/<slug>/<stamp>.txt`. Stamps look like `20260816-142530-9f3a`: sortable as strings, with a random suffix so two writes in one second cannot collide. Only the newest 20 per file are kept.
+**Revisions.** `versions_snapshot()` runs before each `update` that passes the version and title checks, copying the outgoing content to `datasets/.versions/<slug>/<stamp>.txt`. Stamps look like `20260816-142530-9f3a`: sortable as strings, with a random suffix so two writes in one second cannot collide. Only the newest 20 per file are kept.
 
 **Trash.** `delete` renames the file into `datasets-trash/` as `<stamp>__<original>.txt`, so the original name survives and repeated deletes of the same name never clash. Entries older than 30 days are purged whenever the trash is touched. Restoring into a name that is occupied produces `<name>-restored-2.txt` rather than overwriting the live file. Permanently deleting an entry also drops that name's revision directory — but only if no live file is using the name.
 
@@ -212,7 +212,7 @@ Bump `CACHE_VERSION` in `sw.js` when the shell changes, or returning clients kee
 
 **Export** produces a JSON bundle — `{format, version, exported, files: [{name, title, tags, modified, content}]}` — rather than a zip of `.txt` files. Titles and tags live outside the file content, so a zip would silently drop everything Phase 5 introduced. Bundles round trip losslessly.
 
-**Import** accepts both: a `.json` bundle restores every entry with its metadata, and any other file becomes one entry titled after its filename. Files arrive by drag-and-drop onto the sidebar or through the Import button. Incoming titles that collide with existing ones prompt once — skip them, or bring them in as copies.
+**Import** accepts both: a `.json` bundle restores every entry with its metadata, and any other file becomes one entry titled after its filename. Files arrive by drag-and-drop onto the sidebar or through the Import button. When incoming titles collide with existing ones, import offers to skip them or save numbered copies.
 
 Import runs client-side, looping over `store().save()`, so it behaves identically in both modes and needed no new endpoint. The cost is one request per file.
 
@@ -246,7 +246,7 @@ On conflict the user gets four choices, and nothing is discarded until they pick
 | **Open both** | Live content in the View tab, the user's text still in Edit. Both tokens advance, so a later save is a deliberate overwrite. |
 | **Cancel** | Nothing is written; the text stays in the editor. |
 
-`save` deliberately skips the check: creating a file over an existing name already asks for confirmation, so the intent to overwrite is explicit.
+The server holds a shared storage lock across the version check, revision snapshot, and write. The same lock serializes title checks and index changes. Browser storage uses Web Locks for write coordination where supported.
 
 ### Data safety
 
@@ -263,7 +263,7 @@ Drafts are debounced to `localStorage` 600 ms after typing stops, in **both** mo
 
 ## Features
 
-- **Save** — title + tags + body. A live hint previews the slug the title will produce. Saving under a title that already exists offers to replace that file rather than creating a confusing twin.
+- **Save** — title + tags + body. A live hint previews the slug the title will produce. Creating or renaming a file with a title already in use offers the first free numbered title, such as `Notes (2).txt`. Accepting the suggestion retries the save.
 - **Rename / retag** — edit the title or tags while editing the file; both are written with the content on update.
 - **Browse** — a Files / Trash segmented control with counts, per-row actions, and a size + relative-modified line under each name. Rows are keyboard-reachable; the selected file stays highlighted.
 - **Sort** — by recently changed (default), title (natural order, so `file10` follows `file9`), or size.
@@ -338,7 +338,7 @@ Local mode needs nothing at all — open `index.html` directly and the app falls
 - **Empty content is still rejected** by `save` and `update`; the client blocks it up front in both modes so they behave alike. A body of `"0"` is now accepted, which the old `empty()` check refused.
 - **Conflict detection covers `update`, not `delete`.** Deleting a file someone else just changed still succeeds — the content goes to the trash, so it is recoverable, but nobody is warned.
 - **A slug reflects the title a file was created with, not its current one.** Renaming leaves the on-disk name alone, so `q3_planning_draft.txt` may end up titled "Q4 review". This is deliberate — remapping the slug would orphan its revisions and trash entries — but it does mean the directory is not self-describing.
-- **The index is a single JSON file with no locking beyond `LOCK_EX`.** Two writes landing at the same instant can lose one's title change; the content itself is safe, since that goes through the versioned write path.
+- **Server storage mutations share one write lock.** Overlapping writes are serialized across files because the title index is shared. Concurrent PHP runtime verification is pending.
 - **Tags are flat and free-text.** No hierarchy, no rename-a-tag-everywhere, no autocomplete — a typo makes a new tag.
 - **Offline means the shell, not the files.** Opening the app without a network gives you the interface and whatever is in browser storage; server-mode files are not available offline, and there is no queue for edits made while disconnected.
 - **Test coverage is the file layout and the markdown sanitiser, nothing else.** `npm test` catches a broken script tag or a regressed allowlist; it does not exercise storage, auth, or any behaviour.

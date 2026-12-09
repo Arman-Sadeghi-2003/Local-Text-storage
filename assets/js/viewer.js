@@ -141,18 +141,23 @@ async function previewVersion(version) {
 el.versionRestoreBtn.addEventListener('click', async () => {
     const filename = state.selectedFile;
     const content = state.viewedContent;
+    let base = state.viewVersion;
 
-    try {
-        await store().update(filename, content, state.viewVersion);
-        toast(`“${displayName(filename)}” restored to the earlier version.`);
-        closeHistory();
-        await viewFile(filename);
-    } catch (error) {
-        if (error.code === 'conflict') {
+    while (true) {
+        try {
+            await store().update(filename, content, base);
+            toast(`“${displayName(filename)}” restored to the earlier version.`);
             closeHistory();
-            await resolveConflict(filename, content, error.data);
-        } else {
-            toast(error.message, 'error');
+            await viewFile(filename);
+            return;
+        } catch (error) {
+            if (error.code !== 'conflict') {
+                toast(error.message, 'error');
+                return;
+            }
+            closeHistory();
+            base = await resolveConflict(filename, error.data);
+            if (!base) return;
         }
     }
 });
