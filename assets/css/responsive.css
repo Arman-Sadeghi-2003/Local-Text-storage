@@ -4,6 +4,20 @@
    One of the stylesheets in assets/css. They are linked in order;
    the cascade depends on it. */
 
+@media screen and (min-width: 901px) and (min-height: 700px) {
+    .panel {
+        /* Reserve space for the top bar and the margins around the grid. */
+        height: calc(100dvh - 122px);
+    }
+
+    .panel .pane,
+    #saveForm,
+    #textContent,
+    .panel .viewer { min-height: 0; }
+
+    #textContent { resize: none; }
+}
+
 @media (max-width: 900px) {
     .layout { grid-template-columns: 1fr; }
     .sidebar { position: static; max-height: none; }
